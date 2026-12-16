@@ -32,13 +32,17 @@ const MIME_TYPES = {
 };
 
 const BLOCKED_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal']);
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const FETCH_DEADLINE_MS = 14000;
 
 function isPrivateIpOrLocal(hostname) {
   const h = hostname.toLowerCase();
   if (BLOCKED_HOSTS.has(h)) return true;
   if (ALLOW_PRIVATE) return false;
-  if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+  if (h === 'localhost' || /^127\./.test(h) || /^0\./.test(h) || h === '::1' || h === '[::1]') return true;
+  if (/\.local$|\.internal$/i.test(h)) return true;
   if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (/^\[?(fc|fd|fe80:)/i.test(h)) return true;
   return false;
 }
 
@@ -47,7 +51,7 @@ const server = http.createServer(async (req, res) => {
 
   // CORS headers for flexibility
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Expose-Headers', 'X-Final-Url, X-Upstream-Status, X-X-Robots-Tag, X-Content-Type, X-Latency-Ms');
 
   if (req.method === 'OPTIONS') {
@@ -58,7 +62,7 @@ const server = http.createServer(async (req, res) => {
 
   if (reqUrl.pathname === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, engine: 'atlasnexus-node-relay', version: '3.0.0' }));
+    res.end(JSON.stringify({ ok: true, engine: 'atlasnexus-node-relay', version: '3.1.0' }));
     return;
   }
 
@@ -93,7 +97,7 @@ const server = http.createServer(async (req, res) => {
 
     const t0 = performance.now();
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 12000);
+    const timer = setTimeout(() => ctrl.abort(), FETCH_DEADLINE_MS);
 
     try {
       const upstream = await fetch(target.href, {
@@ -101,14 +105,42 @@ const server = http.createServer(async (req, res) => {
         redirect: 'follow',
         signal: ctrl.signal,
         headers: {
-          'User-Agent': 'AtlasNexusBot/3.0 (+https://iliassami.com; spatial-architecture-crawler)',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+          'User-Agent': 'AtlasNexusBot/3.1 (+https://iliassami.com; spatial-architecture-crawler)',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
           'Accept-Language': 'en-US,en;q=0.9'
         }
       });
-      clearTimeout(timer);
 
+      const finalHref = upstream.url || target.href;
+      try {
+        const finalParsed = new URL(finalHref);
+        if (isPrivateIpOrLocal(finalParsed.hostname)) {
+          clearTimeout(timer);
+          try { await upstream.body?.cancel(); } catch {}
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Redirect target host blocked' }));
+          return;
+        }
+      } catch {}
+
+      const contentLen = Number(upstream.headers.get('content-length') || 0);
+      if (contentLen > MAX_BODY_BYTES) {
+        clearTimeout(timer);
+        try { await upstream.body?.cancel(); } catch {}
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Upstream body exceeds 8MB limit' }));
+        return;
+      }
+
+      // Keep abort timer active across body download so slow chunked bodies cannot stall slots
       const ab = await upstream.arrayBuffer();
+      clearTimeout(timer);
+      if (ab.byteLength > MAX_BODY_BYTES) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Upstream body exceeds 8MB limit' }));
+        return;
+      }
+
       const buf = Buffer.from(ab);
       const latency = Math.round(performance.now() - t0);
       const xRobots = upstream.headers.get('x-robots-tag') || '';
@@ -116,7 +148,7 @@ const server = http.createServer(async (req, res) => {
 
       res.writeHead(200, {
         'Content-Type': cType,
-        'X-Final-Url': upstream.url || target.href,
+        'X-Final-Url': finalHref,
         'X-Upstream-Status': String(upstream.status),
         'X-X-Robots-Tag': xRobots,
         'X-Content-Type': cType,

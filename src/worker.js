@@ -4,8 +4,10 @@
  * and exposes /api/health & /api/fetch for CORS-free parallel HTML/sitemap crawling at the edge.
  */
 
-const BLOCKED_HOST_RE = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|::1|\[::1\]|169\.254\.169\.254|metadata\.google\.internal|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/i;
-const FALLBACK_ORIGIN_URL = 'https://iliassami.github.io/atlas-nexus/index.html';
+const BLOCKED_HOST_RE = /^(localhost|127\.\d+\.\d+\.\d+|0\.\d+\.\d+\.\d+|::1|\[::1\]|169\.254\.\d+\.\d+|metadata\.google\.internal|.*\.local|.*\.internal|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|\[?(fc|fd)[0-9a-f:]+\]?|\[?fe80:[0-9a-f:]+\]?)$/i;
+const FALLBACK_ORIGIN_URL = 'https://iliassami.github.io/atlas-nexus/index.html?v=3.1.0';
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const FETCH_DEADLINE_MS = 14000;
 
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -18,6 +20,38 @@ function jsonResponse(payload, status = 200) {
   });
 }
 
+function guardUpstreamStream(body, timer, maxBytes) {
+  if (!body) {
+    clearTimeout(timer);
+    return null;
+  }
+  let totalBytes = 0;
+  let cleared = false;
+  const finishTimer = () => {
+    if (!cleared) {
+      cleared = true;
+      clearTimeout(timer);
+    }
+  };
+  return body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      totalBytes += chunk.byteLength || 0;
+      if (totalBytes > maxBytes) {
+        finishTimer();
+        controller.terminate();
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+    flush() {
+      finishTimer();
+    },
+    cancel() {
+      finishTimer();
+    }
+  }));
+}
+
 export default {
   async fetch(request, env) {
     const reqUrl = new URL(request.url);
@@ -27,14 +61,14 @@ export default {
         status: 204,
         headers: {
           'Access-Control-Allow-Origin': '*',
-          'Access-Control-Allow-Methods': 'GET, OPTIONS',
+          'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
           'Access-Control-Expose-Headers': 'X-Final-Url, X-Upstream-Status, X-X-Robots-Tag, X-Content-Type, X-Latency-Ms'
         }
       });
     }
 
     if (reqUrl.pathname === '/api/health') {
-      return jsonResponse({ ok: true, engine: 'atlasnexus-cf-worker', version: '3.0.0' });
+      return jsonResponse({ ok: true, engine: 'atlasnexus-cf-worker', version: '3.1.0' });
     }
 
     if (reqUrl.pathname === '/favicon.ico') {
@@ -61,7 +95,7 @@ export default {
 
       const t0 = Date.now();
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 12000);
+      const timer = setTimeout(() => ctrl.abort(), FETCH_DEADLINE_MS);
 
       try {
         const upstream = await fetch(target.href, {
@@ -69,24 +103,41 @@ export default {
           redirect: 'follow',
           signal: ctrl.signal,
           headers: {
-            'User-Agent': 'AtlasNexusBot/3.0 (+https://iliassami.com; spatial-architecture-crawler)',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+            'User-Agent': 'AtlasNexusBot/3.1 (+https://iliassami.com; spatial-architecture-crawler)',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9'
           }
         });
-        clearTimeout(timer);
+
+        const finalHref = upstream.url || target.href;
+        try {
+          const finalParsed = new URL(finalHref);
+          if (BLOCKED_HOST_RE.test(finalParsed.hostname)) {
+            clearTimeout(timer);
+            try { await upstream.body?.cancel(); } catch {}
+            return jsonResponse({ error: 'Redirect to private/internal host blocked' }, 403);
+          }
+        } catch {}
+
+        const contentLen = Number(upstream.headers.get('content-length') || 0);
+        if (contentLen > MAX_BODY_BYTES) {
+          clearTimeout(timer);
+          try { await upstream.body?.cancel(); } catch {}
+          return jsonResponse({ error: 'Upstream payload exceeds 8MB limit' }, 413);
+        }
 
         const latency = Date.now() - t0;
         const cType = upstream.headers.get('content-type') || 'application/octet-stream';
         const xRobots = upstream.headers.get('x-robots-tag') || '';
+        const guardedBody = guardUpstreamStream(upstream.body, timer, MAX_BODY_BYTES);
 
-        return new Response(upstream.body, {
+        return new Response(guardedBody, {
           status: 200,
           headers: {
             'Content-Type': cType,
             'Access-Control-Allow-Origin': '*',
             'Access-Control-Expose-Headers': 'X-Final-Url, X-Upstream-Status, X-X-Robots-Tag, X-Content-Type, X-Latency-Ms',
-            'X-Final-Url': upstream.url || target.href,
+            'X-Final-Url': finalHref,
             'X-Upstream-Status': String(upstream.status),
             'X-X-Robots-Tag': xRobots,
             'X-Content-Type': cType,

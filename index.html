@@ -406,9 +406,9 @@
                 </select>
               </div>
               <div class="rounded-xl p-2 flex items-center justify-between gap-2" style="background: var(--surface-muted)">
-                <span class="text-[11px] opacity-70">Workers:</span>
-                <input id="rng-workers" type="range" min="1" max="16" value="8" class="w-16 accent-[#2563eb]" />
-                <span id="lbl-workers" class="font-mono-code text-[11px] font-bold w-5 text-right">8</span>
+                <span class="text-[11px] opacity-70" title="Auto-scales to device CPU cores & relay bandwidth">Workers:</span>
+                <input id="rng-workers" type="range" min="1" max="48" value="16" class="w-16 accent-[#2563eb]" />
+                <span id="lbl-workers" class="font-mono-code text-[11px] font-bold w-6 text-right">16</span>
               </div>
             </div>
 
@@ -1195,7 +1195,12 @@
       hasLocalRelay: false,
       winningRelayByHost: new Map(),
       maxPages: 250,
-      concurrency: 8,
+      hwCores: Math.max(2, Math.min(16, navigator.hardwareConcurrency || 4)),
+      concurrency: Math.min(32, Math.max(8, (navigator.hardwareConcurrency || 4) * 2)),
+      userSetConcurrency: false,
+      relayEndpoint: './api/fetch',
+      directCorsFailByHost: new Map(),
+      relayHealth: new Map(),
       stripTracking: true,
       stripQuery: false,
       respectRobots: true,
@@ -1322,29 +1327,81 @@
 
       function cleanUrlObj(u, stripTracking, stripAllQuery) {
         u.hash = '';
+        let searchStr = u.search || '';
         if (stripAllQuery) {
-          u.search = '';
-        } else if (stripTracking && u.search && u.search.length > 1) {
-          const sp = new URLSearchParams(u.search);
-          let mutated = false;
-          for (const key of Array.from(sp.keys())) {
-            if (TRACKING_PARAMS.has(key.toLowerCase())) {
-              sp.delete(key);
-              mutated = true;
+          searchStr = '';
+        } else if (searchStr && searchStr.length > 1) {
+          const sp = new URLSearchParams(searchStr);
+          if (stripTracking) {
+            for (const key of Array.from(sp.keys())) {
+              if (TRACKING_PARAMS.has(key.toLowerCase())) sp.delete(key);
             }
           }
-          if (mutated) {
-            const qs = sp.toString();
-            u.search = qs ? ('?' + qs) : '';
-          }
+          sp.sort();
+          const qs = sp.toString();
+          searchStr = qs ? ('?' + qs) : '';
         }
-        let p = u.pathname.replace(/\\/+$/, '');
+        let p = u.pathname.replace(/\\/index\\.(html?|php|aspx?)$/i, '/').replace(/\\/+$/, '');
         if (!p) p = '/';
-        return { origin: u.origin.toLowerCase(), host: normalizeHost(u.hostname), path: p, search: u.search, href: u.origin + p + u.search };
+        const normOrigin = u.origin.toLowerCase();
+        return { origin: normOrigin, host: normalizeHost(u.hostname), path: p, search: searchStr, href: normOrigin + p + searchStr };
       }
 
       function isAssetPath(p) {
         return /\\.(jpg|jpeg|png|gif|webp|avif|svg|ico|css|js|mjs|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|zip|tar|rar|7z|pdf)$/i.test(p);
+      }
+
+      /**
+       * Extract Markdown / Agent-Readiness (.md, llms.txt) links, headings & word counts cleanly
+       */
+      function extractMarkdownInsights(mdText, pageUrl, rootHost, opts) {
+        const stripTracking = opts?.stripTracking !== false;
+        const stripQuery = !!opts?.stripQuery;
+        let pageTitle = '';
+        const hM = /^#{1,2}\\s+(.+)$/m.exec(mdText);
+        if (hM) pageTitle = hM[1].replace(/\\s+/g, ' ').trim().slice(0, 120);
+
+        const strippedWords = mdText.replace(/\\x60{3}[\\s\\S]*?\\x60{3}/g, ' ').replace(/[#>*_\\x60\\[\\]()!-]/g, ' ').replace(/\\s+/g, ' ').trim();
+        const wordCount = strippedWords ? strippedWords.split(' ').length : 0;
+
+        const links = [];
+        const discoveredInternal = [];
+        const seenInternal = new Set();
+
+        const mdLinkRe = /(!?)\\[([^\\]]{0,160})\\]\\(\\s*([^\\s)]+)(?:\\s+"[^"]*")?\\s*\\)|<(https?:\\/\\/[^\\s>]+)>/gi;
+        let m;
+        while ((m = mdLinkRe.exec(mdText)) !== null) {
+          if (m[1] === '!') continue; // skip embedded images
+          const rawHref = (m[3] || m[4] || '').trim();
+          if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('mailto:') || rawHref.startsWith('javascript:')) continue;
+          let resolved;
+          try { resolved = new URL(rawHref, pageUrl); } catch { continue; }
+          if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') continue;
+          const anchor = (m[2] || resolved.hostname).replace(/\\s+/g, ' ').trim().slice(0, 80) || '[Link]';
+          const cleaned = cleanUrlObj(resolved, stripTracking, stripQuery);
+          const isInternal = cleaned.host === rootHost;
+          if (isInternal) {
+            if (isAssetPath(cleaned.path)) continue;
+            links.push({ dstUrl: cleaned.href, isInternal: true, nofollow: false, placement: 0, anchor });
+            if (!seenInternal.has(cleaned.href)) {
+              seenInternal.add(cleaned.href);
+              discoveredInternal.push(cleaned.href);
+            }
+          } else {
+            links.push({ dstUrl: resolved.href, isInternal: false, nofollow: false, placement: 0, anchor });
+          }
+        }
+
+        return {
+          pageTitle,
+          h1: pageTitle,
+          canonicalUrl: '',
+          isNoindex: false,
+          wordCount,
+          schemaTypes: 'MarkdownDoc',
+          links,
+          discoveredInternal
+        };
       }
 
       /**
@@ -2085,50 +2142,104 @@
           }
         }
 
-        // 8. 20-Pass Iterative PageRank over Real Internal Pages
+        // 8. Weighted Placement-Aware Convergent PageRank & Reverse CheiRank (Float64 Precision + L1 Early Exit)
         const pageRank = new Float32Array(N);
-        const prNext = new Float32Array(N);
+        const cheiRank = new Float32Array(N);
         const intDenom = Math.max(1, realPageCount);
         const initRank = 1.0 / intDenom;
 
-        const dfOut = new Uint32Array(N);
+        // SEO Reasonable-Surfer placement weighting
+        const PL_WEIGHTS = [1.60, 0.85, 0.45, 0.70]; // 0=Editorial, 1=Nav, 2=Footer, 3=Sidebar
+        const eEffW = new Float32Array(M);
+        const wOutSum = new Float64Array(N);
+        const wInSum = new Float64Array(N);
+
         for (let e = 0; e < M; e++) {
-          if (edgeKind[e] === 0) dfOut[edgeSrc[e]]++;
-        }
-        for (let i = 0; i < N; i++) {
-          pageRank[i] = (!isExtArr[i] && isRealPage[i]) ? initRank : 0;
+          if (edgeKind[e] !== 0) continue;
+          const u = edgeSrc[e], v = edgeDst[e];
+          const w = PL_WEIGHTS[edgePlacement[e]] * (1.0 + Math.min(0.6, Math.log2(Math.max(1, edgeWeight[e])) * 0.22));
+          eEffW[e] = w;
+          wOutSum[u] += w;
+          wInSum[v] += w;
         }
 
         if (M > 0) {
+          const prCur = new Float64Array(N);
+          const prNext = new Float64Array(N);
+          const chCur = new Float64Array(N);
+          const chNext = new Float64Array(N);
+          const isRealInt = new Uint8Array(N);
+          for (let i = 0; i < N; i++) {
+            const ok = (!isExtArr[i] && isRealPage[i]) ? 1 : 0;
+            isRealInt[i] = ok;
+            prCur[i] = ok ? initRank : 0;
+            chCur[i] = ok ? initRank : 0;
+          }
+
           const DAMP = 0.85;
-          for (let iter = 0; iter < 20; iter++) {
+          for (let iter = 0; iter < 36; iter++) {
             let dang = 0;
             for (let i = 0; i < N; i++) {
-              if (!isExtArr[i] && isRealPage[i] && dfOut[i] === 0) dang += pageRank[i];
+              if (isRealInt[i] && wOutSum[i] === 0) dang += prCur[i];
               prNext[i] = 0;
             }
             const baseShare = (1.0 - DAMP) / intDenom + (DAMP * dang) / intDenom;
             for (let i = 0; i < N; i++) {
-              if (!isExtArr[i] && isRealPage[i]) prNext[i] = baseShare;
+              if (isRealInt[i]) prNext[i] = baseShare;
             }
             for (let e = 0; e < M; e++) {
-              if (edgeKind[e] !== 0) continue;
+              const w = eEffW[e];
+              if (w === 0) continue;
               const u = edgeSrc[e], v = edgeDst[e];
-              const d = dfOut[u];
-              if (d > 0) prNext[v] += DAMP * (pageRank[u] / d);
+              prNext[v] += DAMP * prCur[u] * (w / wOutSum[u]);
             }
-            for (let i = 0; i < N; i++) pageRank[i] = prNext[i];
+            let l1 = 0;
+            for (let i = 0; i < N; i++) {
+              if (isRealInt[i]) l1 += Math.abs(prNext[i] - prCur[i]);
+              prCur[i] = prNext[i];
+            }
+            if (l1 < 1e-6 && iter >= 6) break;
           }
 
-          let maxPr = 0.000001, minPr = Infinity;
+          // Reverse CheiRank on G^T (measures hub distribution power vs authority absorption)
+          for (let iter = 0; iter < 28; iter++) {
+            let dangT = 0;
+            for (let i = 0; i < N; i++) {
+              if (isRealInt[i] && wInSum[i] === 0) dangT += chCur[i];
+              chNext[i] = 0;
+            }
+            const baseShareT = (1.0 - DAMP) / intDenom + (DAMP * dangT) / intDenom;
+            for (let i = 0; i < N; i++) {
+              if (isRealInt[i]) chNext[i] = baseShareT;
+            }
+            for (let e = 0; e < M; e++) {
+              const w = eEffW[e];
+              if (w === 0) continue;
+              const u = edgeSrc[e], v = edgeDst[e];
+              chNext[u] += DAMP * chCur[v] * (w / wInSum[v]);
+            }
+            let l1T = 0;
+            for (let i = 0; i < N; i++) {
+              if (isRealInt[i]) l1T += Math.abs(chNext[i] - chCur[i]);
+              chCur[i] = chNext[i];
+            }
+            if (l1T < 1e-6 && iter >= 6) break;
+          }
+
+          let maxPr = 1e-9, minPr = Infinity;
+          let maxCh = 1e-9, minCh = Infinity;
           for (let i = 0; i < N; i++) {
-            if (!isExtArr[i] && isRealPage[i]) {
-              if (pageRank[i] > maxPr) maxPr = pageRank[i];
-              if (pageRank[i] < minPr) minPr = pageRank[i];
+            if (isRealInt[i]) {
+              if (prCur[i] > maxPr) maxPr = prCur[i];
+              if (prCur[i] < minPr) minPr = prCur[i];
+              if (chCur[i] > maxCh) maxCh = chCur[i];
+              if (chCur[i] < minCh) minCh = chCur[i];
             }
           }
           const logMin = Math.log1p(minPr * intDenom);
           const logSpan = Math.max(0.0001, Math.log1p(maxPr * intDenom) - logMin);
+          const chLogMin = Math.log1p(minCh * intDenom);
+          const chLogSpan = Math.max(0.0001, Math.log1p(maxCh * intDenom) - chLogMin);
 
           let maxExt = 1;
           for (let i = 0; i < N; i++) {
@@ -2138,18 +2249,26 @@
           for (let i = 0; i < N; i++) {
             if (isExtArr[i]) {
               pageRank[i] = Math.min(96, Math.round((12 + (Math.log1p(inInternal[i]) / Math.log1p(maxExt)) * 82) * 10) / 10);
+              cheiRank[i] = 0;
             } else if (i === 0) {
               pageRank[i] = 100.0;
+              const nCh = (Math.log1p(chCur[i] * intDenom) - chLogMin) / chLogSpan;
+              cheiRank[i] = Math.max(1.0, Math.min(100.0, Math.round((4 + nCh * 96) * 10) / 10));
             } else if (isRealPage[i]) {
-              const normLog = (Math.log1p(pageRank[i] * intDenom) - logMin) / logSpan;
+              const normLog = (Math.log1p(prCur[i] * intDenom) - logMin) / logSpan;
               pageRank[i] = Math.max(1.0, Math.min(99.4, Math.round((4 + normLog * 95) * 10) / 10));
+              const chNorm = (Math.log1p(chCur[i] * intDenom) - chLogMin) / chLogSpan;
+              cheiRank[i] = Math.max(1.0, Math.min(99.4, Math.round((4 + chNorm * 95) * 10) / 10));
             }
           }
         } else {
-          // Pure sitemap-only mode (no link edges yet): derive structural importance from directory proximity
           for (let i = 0; i < N; i++) {
-            if (i === 0) pageRank[i] = 100;
-            else if (isRealPage[i]) pageRank[i] = Math.max(5, Math.round((78 / Math.max(1, dirDepth[i])) * 10) / 10);
+            if (i === 0) { pageRank[i] = 100; cheiRank[i] = 100; }
+            else if (isRealPage[i]) {
+              const v = Math.max(5, Math.round((78 / Math.max(1, dirDepth[i])) * 10) / 10);
+              pageRank[i] = v;
+              cheiRank[i] = v;
+            }
           }
         }
 
@@ -2165,6 +2284,74 @@
             pageRank[u] = Math.round(bestPr * 0.9 * 10) / 10;
           }
         }
+
+        // 8B. Iterative Tarjan Strongly Connected Components O(V + E) — zero recursion
+        let sccCount = 0;
+        let mainSccSize = 0;
+        if (M > 0 && realPageCount > 0) {
+          const tIndex = new Int32Array(N);
+          const tLow = new Int32Array(N);
+          const onStack = new Uint8Array(N);
+          const edgeCur = new Int32Array(N);
+          for (let i = 0; i < N; i++) {
+            tIndex[i] = -1;
+            edgeCur[i] = outHead[i];
+          }
+          const tStack = new Int32Array(N);
+          let tsLen = 0;
+          const dfsNode = new Int32Array(N);
+          let curT = 0;
+
+          for (let start = 0; start < N; start++) {
+            if (isExtArr[start] || !isRealPage[start] || tIndex[start] !== -1) continue;
+            let sp = 0;
+            dfsNode[sp++] = start;
+            tIndex[start] = tLow[start] = curT++;
+            tStack[tsLen++] = start;
+            onStack[start] = 1;
+
+            while (sp > 0) {
+              const u = dfsNode[sp - 1];
+              const endIdx = outHead[u + 1];
+              let stepped = false;
+              while (edgeCur[u] < endIdx) {
+                const e = outEdgeIdx[edgeCur[u]++];
+                if (edgeKind[e] > 1) continue;
+                const v = edgeDst[e];
+                if (isExtArr[v] || !isRealPage[v]) continue;
+                if (tIndex[v] === -1) {
+                  tIndex[v] = tLow[v] = curT++;
+                  tStack[tsLen++] = v;
+                  onStack[v] = 1;
+                  dfsNode[sp++] = v;
+                  stepped = true;
+                  break;
+                } else if (onStack[v]) {
+                  if (tIndex[v] < tLow[u]) tLow[u] = tIndex[v];
+                }
+              }
+              if (!stepped) {
+                sp--;
+                if (sp > 0) {
+                  const p = dfsNode[sp - 1];
+                  if (tLow[u] < tLow[p]) tLow[p] = tLow[u];
+                }
+                if (tLow[u] === tIndex[u]) {
+                  let sz = 0;
+                  while (true) {
+                    const w = tStack[--tsLen];
+                    onStack[w] = 0;
+                    sz++;
+                    if (w === u) break;
+                  }
+                  sccCount++;
+                  if (sz > mainSccSize) mainSccSize = sz;
+                }
+              }
+            }
+          }
+        }
+        const mainSccRatio = realPageCount > 0 ? mainSccSize / realPageCount : 1;
 
         // 9. Classify Roles & Health Diagnostics
         const nodeType = new Uint8Array(N);
@@ -2219,6 +2406,21 @@
           }
         }
 
+        let reachableShallow = 0;
+        let sameSiloLinks = 0;
+        for (let i = 0; i < N; i++) {
+          if (!isExtArr[i] && isRealPage[i] && (!hasLinkData || clickDepth[i] <= 3)) reachableShallow++;
+        }
+        for (let e = 0; e < M; e++) {
+          if (edgeKind[e] <= 1 && clusterId[edgeSrc[e]] === clusterId[edgeDst[e]]) sameSiloLinks++;
+        }
+        const shallowCov = reachableShallow / intDenom;
+        const issueFreeRatio = Math.max(0, (intDenom - issueCount) / intDenom);
+        const siloCohesion = internalLinkTotal > 0 ? sameSiloLinks / internalLinkTotal : 1;
+        const archScore = Math.max(0, Math.min(100, Math.round(
+          (issueFreeRatio * 0.45 + shallowCov * 0.25 + mainSccRatio * 0.15 + siloCohesion * 0.15) * 100
+        )));
+
         return {
           domain: rootHost,
           rootOrigin,
@@ -2236,6 +2438,10 @@
           deadEndCount,
           deepCount,
           issueCount,
+          sccCount,
+          mainSccSize,
+          mainSccRatio,
+          archScore,
           clusterNames,
           clusterCounts,
           extClusterId,
@@ -2256,6 +2462,7 @@
           outExternal,
           editorialOut,
           pageRank,
+          cheiRank,
           healthFlag,
           httpStatus: new Uint16Array(httpStatuses),
           wordCount: new Uint32Array(wordCounts),
@@ -2583,70 +2790,151 @@
         });
       }
 
+      function collectTransferBuffers(arena) {
+        if (!arena) return [];
+        const bufs = new Set();
+        for (const k in arena) {
+          const v = arena[k];
+          if (v && v.buffer instanceof ArrayBuffer) bufs.add(v.buffer);
+        }
+        return Array.from(bufs);
+      }
+
       self.onmessage = function(e) {
         const msg = e.data;
         if (msg.type === 'EXTRACT_HTML') {
-          const res = extractHtmlInsights(msg.html, msg.pageUrl, msg.rootHost, msg.opts);
+          const res = msg.isMarkdown
+            ? extractMarkdownInsights(msg.html, msg.pageUrl, msg.rootHost, msg.opts)
+            : extractHtmlInsights(msg.html, msg.pageUrl, msg.rootHost, msg.opts);
           self.postMessage({ reqId: msg.reqId, ...res });
         } else if (msg.type === 'SCAN_SITEMAP') {
           const res = scanSitemapText(msg.text);
           self.postMessage({ reqId: msg.reqId, ...res });
         } else if (msg.type === 'BUILD_ARENA') {
           const arena = buildDualArena(msg.payload);
-          self.postMessage({ reqId: msg.reqId, arena });
+          self.postMessage({ reqId: msg.reqId, arena }, collectTransferBuffers(arena));
         } else if (msg.type === 'GEN_BENCHMARK') {
           const arena = generateUnifiedScaleBenchmark(msg.preset);
-          self.postMessage({ reqId: msg.reqId, arena });
+          self.postMessage({ reqId: msg.reqId, arena }, collectTransferBuffers(arena));
         } else if (msg.type === 'PARSE_IMPORT') {
           const arena = parseImportedPayload(msg.text, msg.baseOrigin, msg.opts || {});
-          self.postMessage({ reqId: msg.reqId, arena });
+          self.postMessage({ reqId: msg.reqId, arena }, collectTransferBuffers(arena));
         }
       };
     `;
 
+    // Multi-Core Web Worker Pool (auto-scales across navigator.hardwareConcurrency CPU cores)
     const workerBlob = new Blob([WORKER_SOURCE], { type: 'application/javascript' });
-    const appWorker = new Worker(URL.createObjectURL(workerBlob));
+    const workerBlobUrl = URL.createObjectURL(workerBlob);
+    const WORKER_POOL_SIZE = Math.max(2, Math.min(12, navigator.hardwareConcurrency || 4));
+    const workerPool = [];
+    const workerBusy = new Int32Array(WORKER_POOL_SIZE);
     let workerReqSeq = 1;
     const workerPending = new Map();
 
-    appWorker.onmessage = (e) => {
-      const { reqId, ...data } = e.data;
-      const fn = workerPending.get(reqId);
-      if (fn) {
-        workerPending.delete(reqId);
-        fn(data);
-      }
-    };
+    for (let wi = 0; wi < WORKER_POOL_SIZE; wi++) {
+      const w = new Worker(workerBlobUrl);
+      w._slot = wi;
+      w.onmessage = (e) => {
+        workerBusy[wi] = Math.max(0, workerBusy[wi] - 1);
+        const { reqId, ...data } = e.data;
+        const fn = workerPending.get(reqId);
+        if (fn) {
+          workerPending.delete(reqId);
+          fn(data);
+        }
+      };
+      w.onerror = () => {
+        workerBusy[wi] = Math.max(0, workerBusy[wi] - 1);
+      };
+      workerPool.push(w);
+    }
 
     function askWorker(msg) {
       return new Promise((resolve) => {
         const reqId = workerReqSeq++;
         workerPending.set(reqId, resolve);
-        appWorker.postMessage({ ...msg, reqId });
+        let bestIdx = 0;
+        if (msg.type === 'EXTRACT_HTML' || msg.type === 'SCAN_SITEMAP') {
+          let bestLoad = Infinity;
+          for (let i = 0; i < WORKER_POOL_SIZE; i++) {
+            if (workerBusy[i] < bestLoad) { bestLoad = workerBusy[i]; bestIdx = i; }
+          }
+        }
+        workerBusy[bestIdx]++;
+        workerPool[bestIdx].postMessage({ ...msg, reqId });
       });
     }
 
     /* ========================================================================
-       4. HIGH-SPEED MULTI-STRATEGY FETCH & TRUE WORK-STEALING HYBRID CRAWLER
+       4. ADAPTIVE MULTI-CORE FETCH, CIRCUIT-BREAKER RELAY & PRIORITY FRONTIER
        ======================================================================== */
-    async function detectLocalServerRelay() {
-      if (window.location.protocol !== 'http:' && window.location.protocol !== 'https:') return;
-      const host = window.location.hostname || '';
-      if (/\.github\.io$|\.pages\.dev$|\.vercel\.app$|\.netlify\.app$/i.test(host)) return;
+    const CLOUDFLARE_PUBLIC_RELAY = 'https://atlas-nexus.iliassami57.workers.dev';
+
+    function syncWorkerConcurrencyUi(nextVal) {
+      State.concurrency = nextVal;
+      const rng = document.getElementById('rng-workers');
+      const lbl = document.getElementById('lbl-workers');
+      if (rng) rng.value = String(nextVal);
+      if (lbl) lbl.textContent = String(nextVal);
+    }
+
+    async function probeRelayHealth(url, timeoutMs = 1500) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
-        const ctrl = new AbortController();
-        setTimeout(() => ctrl.abort(), 1200);
-        const r = await fetch('./api/health', { signal: ctrl.signal });
-        if (r.ok) {
-          const j = await r.json();
-          if (j && j.ok) {
-            State.hasLocalRelay = true;
-            const pill = document.getElementById('relay-mode-pill');
+        const r = await fetch(url, { signal: ctrl.signal });
+        clearTimeout(t);
+        if (!r.ok) return null;
+        return await r.json();
+      } catch {
+        clearTimeout(t);
+        return null;
+      }
+    }
+
+    let relayDetectPromise = null;
+    async function detectLocalServerRelay() {
+      const pill = document.getElementById('relay-mode-pill');
+      const host = window.location.hostname || '';
+      const isStaticHost = /\.github\.io$|\.pages\.dev$|\.vercel\.app$|\.netlify\.app$/i.test(host) || (window.location.protocol !== 'http:' && window.location.protocol !== 'https:');
+
+      // 1. Probe same-origin ./api/health on localhost / Cloudflare Workers (skip static CDNs to avoid 404 console noise)
+      if (!isStaticHost) {
+        const j = await probeRelayHealth('./api/health', 1200);
+        if (j && j.ok) {
+          State.hasLocalRelay = true;
+          State.relayEndpoint = './api/fetch';
+          if (pill) {
             pill.textContent = j.engine === 'atlasnexus-cf-worker' ? 'Cloudflare Edge Relay' : 'Local Node Turbo Relay';
             pill.style.color = '#10b981';
           }
+          if (!State.userSetConcurrency) {
+            syncWorkerConcurrencyUi(Math.min(36, Math.max(16, State.hwCores * 3)));
+          }
+          return;
         }
-      } catch {}
+      }
+
+      // 2. Fallback to AtlasNexus public Cloudflare Edge Relay (zero CORS stalls on GitHub Pages / standalone HTML)
+      const cfHealth = await probeRelayHealth(`${CLOUDFLARE_PUBLIC_RELAY}/api/health`, 2200);
+      if (cfHealth && cfHealth.ok) {
+        State.hasLocalRelay = true;
+        State.relayEndpoint = `${CLOUDFLARE_PUBLIC_RELAY}/api/fetch`;
+        if (pill) {
+          pill.textContent = 'Cloudflare Edge Relay';
+          pill.style.color = '#10b981';
+        }
+        if (!State.userSetConcurrency) {
+          syncWorkerConcurrencyUi(Math.min(32, Math.max(16, State.hwCores * 2)));
+        }
+        return;
+      }
+
+      // 3. Offline/Standalone Browser Multi-Relay fallback
+      if (!State.userSetConcurrency) {
+        syncWorkerConcurrencyUi(Math.min(10, Math.max(6, State.hwCores)));
+      }
     }
 
     async function gunzipOrDecodeBytes(uint8) {
@@ -2671,20 +2959,54 @@
       return out;
     }
 
-    async function fetchTimed(url, signal, timeoutMs = 8000) {
+    /**
+     * Full-Lifecycle Deadline Fetch: AbortController stays active through body read
+     * so chunked/stalled upstream responses NEVER freeze a worker slot.
+     */
+    async function fetchBufferTimed(url, signal, timeoutMs = 12000, asJson = false) {
       const ctrl = new AbortController();
       const onExtAbort = () => ctrl.abort();
-      if (signal) signal.addEventListener('abort', onExtAbort, { once: true });
+      if (signal) {
+        if (signal.aborted) throw new Error('ABORTED');
+        signal.addEventListener('abort', onExtAbort, { once: true });
+      }
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const res = await fetch(url, { signal: ctrl.signal });
+        const payload = asJson ? await res.json() : new Uint8Array(await res.arrayBuffer());
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onExtAbort);
-        return res;
+        return { res, payload };
       } catch (err) {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', onExtAbort);
         throw err;
+      }
+    }
+
+    function getRelayStat(id) {
+      let s = State.relayHealth.get(id);
+      if (!s) {
+        s = { failCount: 0, cooldownUntil: 0, disabled: false, ewmaMs: 400 };
+        State.relayHealth.set(id, s);
+      }
+      return s;
+    }
+
+    function recordRelayOutcome(id, ok, dtMs, disablePermanently = false) {
+      const s = getRelayStat(id);
+      if (ok) {
+        s.failCount = 0;
+        s.cooldownUntil = 0;
+        s.ewmaMs = s.ewmaMs * 0.7 + Math.min(8000, dtMs) * 0.3;
+      } else {
+        s.failCount++;
+        if (disablePermanently) {
+          s.disabled = true;
+        } else {
+          const backoffMs = Math.min(45000, 1500 * Math.pow(2, Math.min(5, s.failCount - 1)));
+          s.cooldownUntil = performance.now() + backoffMs;
+        }
       }
     }
 
@@ -2697,97 +3019,119 @@
       if (State.customProxy && State.customProxy.trim()) {
         const pfx = State.customProxy.trim();
         const u = pfx.includes('{url}') ? pfx.replace('{url}', enc) : (pfx + enc);
-        const r = await fetchTimed(u, signal, 9500);
-        if (!r.ok) return { ok: false, status: r.status, text: '', finalUrl: targetUrl };
-        const txt = await gunzipOrDecodeBytes(new Uint8Array(await r.arrayBuffer()));
-        return { ok: true, status: r.status, text: txt, finalUrl: targetUrl };
+        const { res, payload } = await fetchBufferTimed(u, signal, 13000, false);
+        if (!res.ok) return { ok: false, status: res.status, text: '', finalUrl: targetUrl };
+        return { ok: true, status: res.status, text: await gunzipOrDecodeBytes(payload), finalUrl: targetUrl };
       }
 
-      // 2. Local Node.js Turbo Relay (./api/fetch) — zero CORS, reports true status + redirects!
+      // 2. Local Node Turbo Relay or Cloudflare Edge Relay (zero CORS, exact HTTP status + redirects)
       if (State.hasLocalRelay) {
-        try {
-          const r = await fetchTimed(`./api/fetch?url=${enc}`, signal, 11000);
-          if (r.ok) {
-            const upStatus = Number(r.headers.get('x-upstream-status') || 200);
-            const finalUrl = r.headers.get('x-final-url') || targetUrl;
-            const xRobots = r.headers.get('x-x-robots-tag') || '';
-            const cType = r.headers.get('x-content-type') || '';
-            const txt = await gunzipOrDecodeBytes(new Uint8Array(await r.arrayBuffer()));
-            if (upStatus >= 400) {
-              return { ok: false, status: upStatus, text: '', finalUrl, xRobots, cType };
+        const relayBase = State.relayEndpoint || './api/fetch';
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const { res, payload } = await fetchBufferTimed(`${relayBase}?url=${enc}`, signal, 14500, false);
+            if (res.ok) {
+              const upStatus = Number(res.headers.get('x-upstream-status') || 200);
+              const finalUrl = res.headers.get('x-final-url') || targetUrl;
+              const xRobots = res.headers.get('x-x-robots-tag') || '';
+              const cType = res.headers.get('x-content-type') || '';
+              if (upStatus >= 400) {
+                if ((upStatus === 429 || upStatus === 502 || upStatus === 503) && attempt === 0) {
+                  await new Promise(r => setTimeout(r, 300 + Math.random() * 400));
+                  continue;
+                }
+                return { ok: false, status: upStatus, text: '', finalUrl, xRobots, cType };
+              }
+              const txt = await gunzipOrDecodeBytes(payload);
+              return { ok: true, status: upStatus, text: txt, finalUrl, xRobots, cType };
             }
-            return { ok: true, status: upStatus, text: txt, finalUrl, xRobots, cType };
+            if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt === 0) {
+              await new Promise(r => setTimeout(r, 300 + Math.random() * 400));
+              continue;
+            }
+            if (res.status >= 400) {
+              return { ok: false, status: res.status === 502 ? 0 : res.status, text: '', finalUrl: targetUrl };
+            }
+          } catch (err) {
+            if (signal?.aborted) throw new Error('ABORTED');
+            if (attempt === 0) {
+              await new Promise(r => setTimeout(r, 200));
+              continue;
+            }
+            return { ok: false, status: 0, text: '', finalUrl: targetUrl };
           }
-        } catch (err) {
-          if (signal?.aborted) throw new Error('ABORTED');
         }
+        return { ok: false, status: 0, text: '', finalUrl: targetUrl };
       }
 
-      // 3. Standalone Browser Multi-Relay with Winning-Relay Memoization + Hedged Race
+      // 3. Offline / Static Browser Multi-Relay with Partial-CORS Eviction & Circuit Breaker
+      const now = performance.now();
       const relayDefs = [
         {
           id: 'direct',
           run: async () => {
-            const r = await fetchTimed(targetUrl, signal, 2800);
-            if (!r.ok) return { httpErr: true, status: r.status };
-            const txt = await gunzipOrDecodeBytes(new Uint8Array(await r.arrayBuffer()));
-            return { ok: true, status: r.status, text: txt, finalUrl: r.url || targetUrl };
+            const t0 = performance.now();
+            const { res, payload } = await fetchBufferTimed(targetUrl, signal, 3200, false);
+            const dt = performance.now() - t0;
+            if (!res.ok) return { httpErr: true, status: res.status, dt };
+            return { ok: true, status: res.status, text: await gunzipOrDecodeBytes(payload), finalUrl: res.url || targetUrl, dt };
           }
         },
         {
           id: 'allorigins-raw',
           run: async () => {
-            const r = await fetchTimed(`https://api.allorigins.win/raw?url=${enc}`, signal, 8500);
-            if (!r.ok) return { httpErr: r.status === 404 || r.status === 410, status: r.status };
-            const txt = await gunzipOrDecodeBytes(new Uint8Array(await r.arrayBuffer()));
-            return { ok: true, status: 200, text: txt, finalUrl: targetUrl };
-          }
-        },
-        {
-          id: 'cors-lol',
-          run: async () => {
-            const r = await fetchTimed(`https://api.cors.lol/?url=${enc}`, signal, 8500);
-            if (!r.ok) return { httpErr: r.status === 404 || r.status === 410, status: r.status };
-            const txt = await gunzipOrDecodeBytes(new Uint8Array(await r.arrayBuffer()));
-            return { ok: true, status: 200, text: txt, finalUrl: targetUrl };
-          }
-        },
-        {
-          id: 'corsproxy-io',
-          run: async () => {
-            const r = await fetchTimed(`https://corsproxy.io/?url=${enc}`, signal, 8500);
-            if (!r.ok) return { httpErr: r.status === 404 || r.status === 410, status: r.status };
-            const txt = await gunzipOrDecodeBytes(new Uint8Array(await r.arrayBuffer()));
-            return { ok: true, status: 200, text: txt, finalUrl: targetUrl };
+            const t0 = performance.now();
+            const { res, payload } = await fetchBufferTimed(`https://api.allorigins.win/raw?url=${enc}`, signal, 7500, false);
+            const dt = performance.now() - t0;
+            if (!res.ok) {
+              if (res.status === 401 || res.status === 403) recordRelayOutcome('allorigins-raw', false, dt, true);
+              else if (res.status === 429 || res.status >= 500) recordRelayOutcome('allorigins-raw', false, dt, false);
+              return { httpErr: res.status === 404 || res.status === 410, status: res.status, dt };
+            }
+            recordRelayOutcome('allorigins-raw', true, dt);
+            return { ok: true, status: 200, text: await gunzipOrDecodeBytes(payload), finalUrl: targetUrl, dt };
           }
         },
         {
           id: 'allorigins-json',
           run: async () => {
-            const r = await fetchTimed(`https://api.allorigins.win/get?url=${enc}`, signal, 9000);
-            if (!r.ok) return { httpErr: false, status: r.status };
-            const j = await r.json();
+            const t0 = performance.now();
+            const { res, payload: j } = await fetchBufferTimed(`https://api.allorigins.win/get?url=${enc}`, signal, 8000, true);
+            const dt = performance.now() - t0;
+            if (!res.ok) {
+              if (res.status === 401 || res.status === 403) recordRelayOutcome('allorigins-json', false, dt, true);
+              else if (res.status === 429 || res.status >= 500) recordRelayOutcome('allorigins-json', false, dt, false);
+              return { httpErr: false, status: res.status, dt };
+            }
             if (!j || !j.contents) throw new Error('Empty');
+            recordRelayOutcome('allorigins-json', true, dt);
             const txt = typeof j.contents === 'string' && j.contents.startsWith('data:')
               ? await gunzipOrDecodeBytes(decodeBase64Uri(j.contents))
               : String(j.contents);
-            return { ok: true, status: 200, text: txt, finalUrl: targetUrl };
+            return { ok: true, status: 200, text: txt, finalUrl: targetUrl, dt };
           }
         }
       ];
 
+      const directBlockedForHost = (State.directCorsFailByHost.get(host) || 0) >= 2;
       const winningId = State.winningRelayByHost.get(host);
-      if (winningId) {
+
+      if (winningId && !(winningId === 'direct' && directBlockedForHost)) {
         const fast = relayDefs.find(r => r.id === winningId);
-        if (fast) {
+        const rs = fast ? getRelayStat(fast.id) : null;
+        if (fast && (!rs || (!rs.disabled && rs.cooldownUntil <= now))) {
           try {
             const res = await fast.run();
             if (res.ok && res.text.trim().length > 0) return res;
             if (res.httpErr) return { ok: false, status: res.status, text: '', finalUrl: targetUrl };
           } catch {}
+          if (winningId === 'direct') {
+            const fc = (State.directCorsFailByHost.get(host) || 0) + 1;
+            State.directCorsFailByHost.set(host, fc);
+            if (fc >= 2) State.winningRelayByHost.delete(host);
+          }
         }
-      } else {
-        // First probe on host: try direct quickly, then race top 3 CORS relays concurrently!
+      } else if (!directBlockedForHost && !winningId) {
         try {
           const directRes = await relayDefs[0].run();
           if (directRes.ok && directRes.text.trim().length > 0) {
@@ -2795,88 +3139,162 @@
             return directRes;
           }
           if (directRes.httpErr) return { ok: false, status: directRes.status, text: '', finalUrl: targetUrl };
-        } catch {}
+        } catch {
+          if (host) State.directCorsFailByHost.set(host, (State.directCorsFailByHost.get(host) || 0) + 1);
+        }
+      }
 
+      // Race healthy external relays concurrently (bounded single wave, never sequential 35s loops!)
+      const activeRelays = relayDefs.slice(1).filter(rel => {
+        const rs = getRelayStat(rel.id);
+        return !rs.disabled && rs.cooldownUntil <= performance.now();
+      });
+      if (activeRelays.length > 0) {
         try {
           const raced = await Promise.any(
-            relayDefs.slice(1, 4).map(async (rel) => {
+            activeRelays.map(async (rel) => {
               const out = await rel.run();
               if (!out.ok || !out.text || out.text.trim().length === 0) throw new Error('No content');
               return { id: rel.id, out };
             })
           );
-          if (host) State.winningRelayByHost.set(host, raced.id);
+          if (host && raced.id !== 'direct') State.winningRelayByHost.set(host, raced.id);
           return raced.out;
         } catch {}
-      }
-
-      // Final fallback sweep
-      for (let i = 1; i < relayDefs.length; i++) {
-        if (signal?.aborted) throw new Error('ABORTED');
-        try {
-          const res = await relayDefs[i].run();
-          if (res.ok && res.text.trim().length > 0) {
-            if (host) State.winningRelayByHost.set(host, relayDefs[i].id);
-            return res;
-          }
-          if (res.httpErr) return { ok: false, status: res.status, text: '', finalUrl: targetUrl };
-        } catch {
-          if (signal?.aborted) throw new Error('ABORTED');
-        }
       }
 
       return { ok: false, status: 0, text: '', finalUrl: targetUrl };
     }
 
     /**
-     * True Work-Stealing Async Worker Pool:
-     * Wakes all idle workers immediately whenever new items are pushed into the queue!
+     * O(1) 3-Tier Priority Frontier Pool with AIMD Dynamic Concurrency & Per-Item Hard Watchdog
      */
-    async function runWorkStealingPool(queue, workerCount, processItemFn, signal, shouldStopFn = () => false) {
-      let active = 0;
-      const waiters = [];
+    function createFrontierPool(initialItems, workerMax, processItemFn, signal, shouldStopFn = () => false, options = {}) {
+      const q0 = []; let h0 = 0; // Tier 0: Seed, Sitemaps, Shallow Depth
+      const q1 = []; let h1 = 0; // Tier 1: Standard Internal Links
+      const q2 = []; let h2 = 0; // Tier 2: Markdown / Parameterized / Deep Pagination
 
-      function wakeAll() {
-        while (waiters.length > 0) {
-          const resolve = waiters.shift();
-          resolve();
-        }
+      for (let i = 0; i < initialItems.length; i++) q0.push(initialItems[i]);
+
+      let producerPending = !!options.hasAsyncProducer;
+      let active = 0;
+      const ceiling = Math.max(1, workerMax);
+      let aimdTarget = ceiling;
+      let okStreak = 0;
+      const waiters = [];
+      const itemTimeoutMs = options.itemTimeoutMs || 18000;
+
+      function queuedCount() {
+        return (q0.length - h0) + (q1.length - h1) + (q2.length - h2);
       }
 
-      function enqueue(item) {
-        queue.push(item);
+      function dequeue() {
+        if (h0 < q0.length) {
+          const it = q0[h0]; q0[h0++] = undefined;
+          if (h0 > 2048 && h0 * 2 >= q0.length) { q0.splice(0, h0); h0 = 0; }
+          return it;
+        }
+        if (h1 < q1.length) {
+          const it = q1[h1]; q1[h1++] = undefined;
+          if (h1 > 2048 && h1 * 2 >= q1.length) { q1.splice(0, h1); h1 = 0; }
+          return it;
+        }
+        if (h2 < q2.length) {
+          const it = q2[h2]; q2[h2++] = undefined;
+          if (h2 > 2048 && h2 * 2 >= q2.length) { q2.splice(0, h2); h2 = 0; }
+          return it;
+        }
+        return undefined;
+      }
+
+      function wakeAll() {
+        while (waiters.length > 0) waiters.shift()();
+      }
+
+      function enqueue(item, tier = 1) {
+        if (tier <= 0) q0.push(item);
+        else if (tier === 2) q2.push(item);
+        else q1.push(item);
         wakeAll();
       }
 
-      async function workerLoop() {
+      function markProducerDone() {
+        producerPending = false;
+        wakeAll();
+      }
+
+      function adaptConcurrency(wasHealthy, latencyMs) {
+        if (wasHealthy && latencyMs < 1200) {
+          okStreak++;
+          if (okStreak >= 8 && aimdTarget < ceiling) {
+            aimdTarget++;
+            okStreak = 0;
+            wakeAll();
+          }
+        } else if (!wasHealthy) {
+          okStreak = 0;
+          if (aimdTarget > Math.max(4, Math.floor(ceiling * 0.4))) {
+            aimdTarget = Math.max(4, Math.floor(aimdTarget * 0.75));
+          }
+        }
+      }
+
+      async function workerLoop(slotIdx) {
         while (!signal.aborted && !shouldStopFn()) {
-          if (queue.length === 0) {
-            if (active === 0) {
+          if (slotIdx >= aimdTarget || queuedCount() === 0) {
+            if (queuedCount() === 0 && active === 0 && (!producerPending || signal.aborted || shouldStopFn())) {
               wakeAll();
               return;
             }
-            await new Promise(resolve => waiters.push(resolve));
+            await new Promise(resolve => {
+              waiters.push(resolve);
+              if (signal) signal.addEventListener('abort', resolve, { once: true });
+            });
             continue;
           }
 
-          const item = queue.shift();
+          const item = dequeue();
+          if (item === undefined) continue;
+
           active++;
+          const t0 = performance.now();
+          let wdTimer = null;
           try {
-            await processItemFn(item, enqueue);
+            const outcome = await Promise.race([
+              processItemFn(item, enqueue),
+              new Promise((resolve) => {
+                wdTimer = setTimeout(() => resolve({ __watchdogTimeout: true }), itemTimeoutMs);
+              })
+            ]);
+            clearTimeout(wdTimer);
+            const dt = performance.now() - t0;
+            if (outcome && outcome.__watchdogTimeout) adaptConcurrency(false, dt);
+            else adaptConcurrency(!(outcome && outcome.throttled), dt);
           } catch {
-            // Isolate individual URL failures cleanly
+            clearTimeout(wdTimer);
+            adaptConcurrency(false, performance.now() - t0);
           } finally {
             active--;
             wakeAll();
           }
         }
+        wakeAll();
       }
 
       const pool = [];
-      for (let i = 0; i < Math.max(1, workerCount); i++) {
-        pool.push(workerLoop());
-      }
-      await Promise.all(pool);
+      for (let i = 0; i < ceiling; i++) pool.push(workerLoop(i));
+
+      return {
+        done: Promise.all(pool),
+        enqueue,
+        markProducerDone,
+        queuedCount,
+        getActiveWindow: () => aimdTarget
+      };
+    }
+
+    async function runWorkStealingPool(queue, workerCount, processItemFn, signal, shouldStopFn = () => false) {
+      return createFrontierPool(queue, workerCount, processItemFn, signal, shouldStopFn).done;
     }
 
     function parseRobotsRules(robotsText) {
@@ -2942,6 +3360,40 @@
       }
     }
 
+    function canonicalizeCrawlUrl(rawUrl, baseOrigin, stripTracking, stripAllQuery) {
+      try {
+        const u = new URL(rawUrl, baseOrigin);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        u.hash = '';
+        let searchStr = u.search || '';
+        if (stripAllQuery) {
+          searchStr = '';
+        } else if (searchStr && searchStr.length > 1) {
+          const sp = new URLSearchParams(searchStr);
+          if (stripTracking) {
+            const tr = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id', 'fbclid', 'gclid', 'dclid', 'msclkid', 'mc_cid', 'mc_eid', '_ga', '_gl', 'igshid', 'ref'];
+            for (let i = 0; i < tr.length; i++) sp.delete(tr[i]);
+          }
+          sp.sort();
+          const qs = sp.toString();
+          searchStr = qs ? ('?' + qs) : '';
+        }
+        let p = u.pathname.replace(/\/index\.(html?|php|aspx?)$/i, '/').replace(/\/+$/, '');
+        if (!p) p = '/';
+        const host = u.hostname.toLowerCase().replace(/^www\./, '');
+        const href = u.origin.toLowerCase() + p + searchStr;
+        return { href, host, path: p, search: searchStr };
+      } catch {
+        return null;
+      }
+    }
+
+    function classifyFrontierTier(pathStr, searchStr) {
+      if (/\.(md|markdown|txt)(\?.*)?$/i.test(pathStr) || searchStr) return 2;
+      const segs = pathStr.split('/').filter(Boolean).length;
+      return segs <= 1 ? 0 : 1;
+    }
+
     async function startUnifiedCrawl(rawInput) {
       let cleaned = (rawInput || '').trim();
       if (!cleaned) return;
@@ -2956,6 +3408,10 @@
         return;
       }
 
+      if (relayDetectPromise) {
+        try { await relayDetectPromise; } catch {}
+      }
+
       const abortCtrl = new AbortController();
       State.abortCtrl = abortCtrl;
       setCrawlUiState(true);
@@ -2963,7 +3419,8 @@
       const tStart = performance.now();
       const origin = parsedSeed.origin;
       const rootHost = parsedSeed.hostname.toLowerCase().replace(/^www\./, '');
-      const seedHref = parsedSeed.href;
+      const seedNorm = canonicalizeCrawlUrl(parsedSeed.href, origin, State.stripTracking, State.stripQuery);
+      const seedHref = seedNorm ? seedNorm.href : parsedSeed.href;
       const isDirectSitemap = /\.(xml|xml\.gz|txt)(\?.*)?$/i.test(parsedSeed.pathname) || /sitemap/i.test(parsedSeed.pathname);
 
       let mode = State.crawlMode;
@@ -2975,11 +3432,12 @@
       let robotsDisallows = [];
       let sitemapsDone = 0;
       let htmlPagesDone = 0;
+      let lastStatusPaint = 0;
 
       const workerOpts = { stripTracking: State.stripTracking, stripQuery: State.stripQuery };
 
       try {
-        setStatus(`Probing ${rootHost} (${mode.toUpperCase()} mode)…`, 'busy', 6);
+        setStatus(`Probing ${rootHost} (${mode.toUpperCase()} · ${State.concurrency} workers · ${WORKER_POOL_SIZE} CPU cores)…`, 'busy', 6);
 
         // Step 1: Always inspect robots.txt quickly (both for Disallow rules & Sitemap discovery)
         let robotsSitemaps = [];
@@ -2992,108 +3450,102 @@
           }
         } catch {}
 
-        // Step 2: Parallel Sitemap Recursive Crawler Task
-        const sitemapTask = (mode === 'sitemap' || mode === 'hybrid') ? (async () => {
-          const visitedSm = new Set();
-          const smQueue = [];
+        const maxCap = State.maxPages; // 0 = Unlimited
+        const visitedHtml = new Set([seedHref]);
+        const queryPatternCount = new Map();
+        let htmlPoolCtrl = null;
 
-          if (isDirectSitemap) {
-            smQueue.push(seedHref);
-          } else if (robotsSitemaps.length > 0) {
-            for (let i = 0; i < robotsSitemaps.length; i++) smQueue.push(robotsSitemaps[i]);
-          } else {
-            const candidates = [
-              `${origin}/sitemap.xml`,
-              `${origin}/sitemap_index.xml`,
-              `${origin}/wp-sitemap.xml`,
-              `${origin}/sitemap.xml.gz`,
-              `${origin}/sitemap.txt`
-            ];
-            const probeRes = await Promise.allSettled(candidates.map(async (ep) => {
-              const r = await fetchResourceFast(ep, abortCtrl.signal);
-              if (!r.ok || !r.text) return null;
-              const scan = await askWorker({ type: 'SCAN_SITEMAP', text: r.text });
-              if (scan.urls.length > 0 || scan.childSitemaps.length > 0) return { ep, scan };
-              return null;
-            }));
-            for (let i = 0; i < probeRes.length; i++) {
-              if (probeRes[i].status === 'fulfilled' && probeRes[i].value) {
-                const { ep, scan } = probeRes[i].value;
-                visitedSm.add(ep);
-                sitemapsDone++;
-                for (let k = 0; k < scan.urls.length; k++) sitemapEntries.push(scan.urls[k]);
-                for (let k = 0; k < scan.childSitemaps.length; k++) smQueue.push(scan.childSitemaps[k]);
-              }
-            }
+        function maybeEnqueueHtmlUrl(rawCandidate, priorityOverride = -1) {
+          if (mode === 'sitemap' || abortCtrl.signal.aborted) return;
+          if (!htmlPoolCtrl) return;
+          if (maxCap > 0 && visitedHtml.size >= maxCap * 2.5) return;
+          const norm = canonicalizeCrawlUrl(rawCandidate, origin, State.stripTracking, State.stripQuery);
+          if (!norm || norm.host !== rootHost) return;
+          if (/\.(jpg|jpeg|png|gif|webp|avif|svg|ico|css|js|mjs|woff2?|ttf|eot|otf|mp4|webm|mp3|wav|zip|tar|rar|7z|pdf)$/i.test(norm.path)) return;
+          if (visitedHtml.has(norm.href) || isBlockedByRobots(norm.href, robotsDisallows)) return;
+
+          // Guard against unbounded parameterized/calendar trap URLs on same pathname
+          if (norm.search) {
+            const cnt = queryPatternCount.get(norm.path) || 0;
+            if (cnt >= 16) return;
+            queryPatternCount.set(norm.path, cnt + 1);
           }
 
-          if (smQueue.length > 0 && !abortCtrl.signal.aborted) {
-            await runWorkStealingPool(
-              smQueue,
-              State.concurrency,
-              async (smUrl, enqueue) => {
-                if (visitedSm.has(smUrl)) return;
-                visitedSm.add(smUrl);
-                const r = await fetchResourceFast(smUrl, abortCtrl.signal);
-                if (!r.ok || !r.text) return;
-                const scan = await askWorker({ type: 'SCAN_SITEMAP', text: r.text });
-                sitemapsDone++;
-                for (let i = 0; i < scan.urls.length; i++) sitemapEntries.push(scan.urls[i]);
-                for (let i = 0; i < scan.childSitemaps.length; i++) {
-                  const ch = scan.childSitemaps[i];
-                  if (!visitedSm.has(ch)) enqueue(ch);
-                }
-                if (mode === 'sitemap') {
-                  const elapsedS = Math.max(0.1, (performance.now() - tStart) / 1000);
-                  setStatus(
-                    `Sitemap: ${numFmt.format(sitemapEntries.length)} URLs (${sitemapsDone} sitemaps, ${smQueue.length} queued • ${Math.round(sitemapEntries.length / elapsedS)} URLs/s)`,
-                    'busy',
-                    Math.min(92, 15 + sitemapsDone * 4)
-                  );
-                }
-              },
-              abortCtrl.signal
-            );
-          }
-        })() : Promise.resolve();
+          visitedHtml.add(norm.href);
+          const tier = priorityOverride >= 0 ? priorityOverride : classifyFrontierTier(norm.path, norm.search);
+          htmlPoolCtrl.enqueue(norm.href, tier);
+        }
 
-        // Step 3: True Work-Stealing BFS HTML Link Network Crawler Task
-        const htmlTask = (mode === 'html' || mode === 'hybrid') ? (async () => {
-          const visitedHtml = new Set([seedHref]);
-          const htmlQueue = [seedHref];
-          const maxCap = State.maxPages; // 0 = Unlimited
+        function emitLiveCrawlStatus(force = false) {
+          const now = performance.now();
+          if (!force && now - lastStatusPaint < 75) return;
+          lastStatusPaint = now;
+          const elapsedS = Math.max(0.1, (now - tStart) / 1000);
+          const rate = (htmlPagesDone / elapsedS).toFixed(1);
+          const win = htmlPoolCtrl ? htmlPoolCtrl.getActiveWindow() : State.concurrency;
+          const pct = maxCap > 0 ? Math.round((htmlPagesDone / maxCap) * 90) : Math.min(90, 10 + Math.round(htmlPagesDone * 0.2));
+          setStatus(
+            `Crawled ${numFmt.format(htmlPagesDone)} pages (${rate}/s · ${win}w) • ${numFmt.format(collectedEdges.length)} links • ${numFmt.format(sitemapEntries.length)} sitemap URLs`,
+            'busy',
+            pct
+          );
+        }
 
-          await runWorkStealingPool(
-            htmlQueue,
+        // Step 3 setup before Step 2 starts so sitemapTask can stream URLs straight into HTML Tier-0 frontier!
+        let htmlDonePromise = Promise.resolve();
+        if (mode === 'html' || mode === 'hybrid') {
+          htmlPoolCtrl = createFrontierPool(
+            [seedHref],
             State.concurrency,
-            async (pageUrl, enqueue) => {
-              if (maxCap > 0 && htmlPagesDone >= maxCap) return;
-              if (isBlockedByRobots(pageUrl, robotsDisallows)) return;
+            async (pageUrl) => {
+              if (maxCap > 0 && htmlPagesDone >= maxCap) return {};
+              if (isBlockedByRobots(pageUrl, robotsDisallows)) return {};
 
               const r = await fetchResourceFast(pageUrl, abortCtrl.signal);
               if (!r.ok) {
                 if (r.status >= 400) {
                   collectedPages.push({ url: pageUrl, title: `HTTP ${r.status}`, status: r.status });
                 }
-                return;
+                return { throttled: r.status === 429 || r.status === 503 || r.status === 0 };
               }
-              if (r.cType && !/html|xhtml|text\/plain/i.test(r.cType)) return;
-              if (!r.text || !/<a[\s>]|<html|<body/i.test(r.text)) return;
+
+              const finalHref = r.finalUrl || pageUrl;
+              const finalNorm = canonicalizeCrawlUrl(finalHref, origin, State.stripTracking, State.stripQuery);
+              if (finalNorm && finalNorm.href !== pageUrl) {
+                visitedHtml.add(finalNorm.href);
+              }
+
+              const isHtmlCType = !r.cType || /html|xhtml/i.test(r.cType);
+              const isMdDoc = !isHtmlCType && (/text\/markdown|text\/plain/i.test(r.cType) || /\.(md|markdown|txt)(\?.*)?$/i.test(finalHref));
+              if (!isHtmlCType && !isMdDoc) {
+                // Record HTTP status of linked JSON/XML/structured endpoints without HTML parsing
+                if (/json|xml|rss|atom/i.test(r.cType || '')) {
+                  if (maxCap === 0 || htmlPagesDone < maxCap) {
+                    htmlPagesDone++;
+                    collectedPages.push({ url: finalHref, title: '', status: r.status || 200, schemaTypes: 'StructuredDoc' });
+                    emitLiveCrawlStatus(false);
+                  }
+                }
+                return {};
+              }
+              if (!r.text || !r.text.trim()) return {};
+              if (!isMdDoc && !/<a[\s>]|<html|<body|<title|<main/i.test(r.text)) return {};
 
               const insights = await askWorker({
                 type: 'EXTRACT_HTML',
                 html: r.text,
-                pageUrl: r.finalUrl || pageUrl,
+                pageUrl: finalHref,
                 rootHost,
-                opts: workerOpts
+                opts: workerOpts,
+                isMarkdown: isMdDoc
               });
 
-              if (maxCap > 0 && htmlPagesDone >= maxCap) return;
+              if (maxCap > 0 && htmlPagesDone >= maxCap) return {};
               htmlPagesDone++;
 
               const xNoindex = r.xRobots ? /noindex/i.test(r.xRobots) : false;
               collectedPages.push({
-                url: r.finalUrl || pageUrl,
+                url: finalHref,
                 title: insights.pageTitle || '',
                 h1: insights.h1 || '',
                 canonicalUrl: insights.canonicalUrl || '',
@@ -3106,7 +3558,7 @@
               for (let i = 0; i < insights.links.length; i++) {
                 const l = insights.links[i];
                 collectedEdges.push({
-                  src: r.finalUrl || pageUrl,
+                  src: finalHref,
                   dst: l.dstUrl,
                   anchor: l.anchor,
                   nofollow: l.nofollow,
@@ -3115,30 +3567,98 @@
               }
 
               for (let i = 0; i < insights.discoveredInternal.length; i++) {
-                const nextU = insights.discoveredInternal[i];
-                if (!visitedHtml.has(nextU) && !isBlockedByRobots(nextU, robotsDisallows)) {
-                  if (maxCap === 0 || visitedHtml.size < maxCap * 2.5) {
-                    visitedHtml.add(nextU);
-                    enqueue(nextU);
-                  }
-                }
+                maybeEnqueueHtmlUrl(insights.discoveredInternal[i], -1);
               }
 
-              const elapsedS = Math.max(0.1, (performance.now() - tStart) / 1000);
-              const rate = (htmlPagesDone / elapsedS).toFixed(1);
-              const pct = maxCap > 0 ? Math.round((htmlPagesDone / maxCap) * 90) : Math.min(90, 10 + htmlPagesDone);
-              setStatus(
-                `Crawled ${numFmt.format(htmlPagesDone)} pages (${rate}/s) • ${numFmt.format(collectedEdges.length)} links • ${numFmt.format(sitemapEntries.length)} sitemap URLs`,
-                'busy',
-                pct
-              );
+              emitLiveCrawlStatus(false);
+              return { throttled: false };
             },
             abortCtrl.signal,
-            () => maxCap > 0 && htmlPagesDone >= maxCap
+            () => maxCap > 0 && htmlPagesDone >= maxCap,
+            { hasAsyncProducer: (mode === 'hybrid'), itemTimeoutMs: 18000 }
           );
+          htmlDonePromise = htmlPoolCtrl.done;
+        }
+
+        // Step 2: Parallel Sitemap Recursive Crawler Task (simultaneously feeds unlinked/orphan URLs into Tier 0!)
+        const sitemapTask = (mode === 'sitemap' || mode === 'hybrid') ? (async () => {
+          try {
+            const visitedSm = new Set();
+            const smQueue = [];
+
+            const ingestScan = (scan, smEnqueue) => {
+              sitemapsDone++;
+              for (let i = 0; i < scan.urls.length; i++) {
+                const entry = scan.urls[i];
+                sitemapEntries.push(entry);
+                if (mode === 'hybrid') maybeEnqueueHtmlUrl(entry.l || entry, 0);
+              }
+              for (let i = 0; i < scan.childSitemaps.length; i++) {
+                const ch = scan.childSitemaps[i];
+                if (!visitedSm.has(ch)) smEnqueue ? smEnqueue(ch, 0) : smQueue.push(ch);
+              }
+            };
+
+            if (isDirectSitemap) {
+              smQueue.push(seedHref);
+            } else if (robotsSitemaps.length > 0) {
+              for (let i = 0; i < robotsSitemaps.length; i++) smQueue.push(robotsSitemaps[i]);
+            } else {
+              const candidates = [
+                `${origin}/sitemap.xml`,
+                `${origin}/sitemap_index.xml`,
+                `${origin}/wp-sitemap.xml`,
+                `${origin}/sitemap.xml.gz`,
+                `${origin}/sitemap.txt`
+              ];
+              const probeRes = await Promise.allSettled(candidates.map(async (ep) => {
+                const r = await fetchResourceFast(ep, abortCtrl.signal);
+                if (!r.ok || !r.text) return null;
+                const scan = await askWorker({ type: 'SCAN_SITEMAP', text: r.text });
+                if (scan.urls.length > 0 || scan.childSitemaps.length > 0) return { ep, scan };
+                return null;
+              }));
+              for (let i = 0; i < probeRes.length; i++) {
+                if (probeRes[i].status === 'fulfilled' && probeRes[i].value) {
+                  const { ep, scan } = probeRes[i].value;
+                  visitedSm.add(ep);
+                  ingestScan(scan, null);
+                }
+              }
+            }
+
+            if (smQueue.length > 0 && !abortCtrl.signal.aborted) {
+              await createFrontierPool(
+                smQueue,
+                Math.min(24, State.concurrency),
+                async (smUrl, smEnqueue) => {
+                  if (visitedSm.has(smUrl)) return {};
+                  visitedSm.add(smUrl);
+                  const r = await fetchResourceFast(smUrl, abortCtrl.signal);
+                  if (!r.ok || !r.text) return {};
+                  const scan = await askWorker({ type: 'SCAN_SITEMAP', text: r.text });
+                  ingestScan(scan, smEnqueue);
+                  if (mode === 'sitemap') {
+                    const elapsedS = Math.max(0.1, (performance.now() - tStart) / 1000);
+                    setStatus(
+                      `Sitemap: ${numFmt.format(sitemapEntries.length)} URLs (${sitemapsDone} sitemaps • ${Math.round(sitemapEntries.length / elapsedS)} URLs/s)`,
+                      'busy',
+                      Math.min(92, 15 + sitemapsDone * 4)
+                    );
+                  } else {
+                    emitLiveCrawlStatus(true);
+                  }
+                  return {};
+                },
+                abortCtrl.signal
+              ).done;
+            }
+          } finally {
+            if (htmlPoolCtrl) htmlPoolCtrl.markProducerDone();
+          }
         })() : Promise.resolve();
 
-        await Promise.all([sitemapTask, htmlTask]);
+        await Promise.all([sitemapTask, htmlDonePromise]);
       } finally {
         setCrawlUiState(false);
         State.abortCtrl = null;
@@ -3736,17 +4256,28 @@
 
           worldGroup.add(crystalLiftGroup);
 
-          // Single Merged Parabolic Bridges (Stratified across Cross-Silo, Same-Silo, External, or Directory!)
+          // Single Merged Parabolic Bridges (Priority-Stratified: Cross-Silo / Pillar / Editorial Backbone First)
           const arcBudget = maxDensity ? 9000 : 2800;
           const sampled = [];
           if (a.edgeCount > 0) {
-            const stride = Math.max(1, Math.floor(a.edgeCount / arcBudget));
-            for (let e = 0; e < a.edgeCount && sampled.length < arcBudget; e += stride) {
+            const hiSampled = [];
+            const regSampled = [];
+            const stride = Math.max(1, Math.floor(a.edgeCount / (arcBudget * 3)));
+            for (let e = 0; e < a.edgeCount; e += stride) {
               const u = a.edgeSrc[e], v = a.edgeDst[e], k = a.edgeKind[e];
               if (!placed[u] || !placed[v]) continue;
               if (State.scope === 'internal' && k >= 2) continue;
               if (State.scope === 'external' && k < 2) continue;
-              sampled.push(e);
+              const isHighSignal = (a.clusterId[u] !== a.clusterId[v] && k <= 1) || (a.edgePlacement[e] === 0 && (a.pageRank[u] + a.pageRank[v]) >= 95);
+              if (isHighSignal && hiSampled.length < arcBudget) hiSampled.push(e);
+              else if (regSampled.length < arcBudget) regSampled.push(e);
+            }
+            const hiKeep = Math.min(hiSampled.length, Math.floor(arcBudget * 0.65));
+            for (let i = 0; i < hiKeep; i++) sampled.push(hiSampled[i]);
+            const regNeed = arcBudget - sampled.length;
+            const regStep = regSampled.length > regNeed ? Math.ceil(regSampled.length / Math.max(1, regNeed)) : 1;
+            for (let i = 0; i < regSampled.length && sampled.length < arcBudget; i += regStep) {
+              sampled.push(regSampled[i]);
             }
           }
 
@@ -3899,6 +4430,7 @@
       const pointer = new THREE.Vector2();
       let pointerDirty = false;
       let lastX = 0, lastY = 0;
+      let lastRaycastAt = 0;
       let downXY = { x: 0, y: 0 };
 
       function raycastAt(cx, cy) {
@@ -3947,10 +4479,11 @@
 
       function animate(now) {
         requestAnimationFrame(animate);
-        if (State.view !== 'world') return;
+        if (State.view !== 'world' || document.hidden) return;
 
-        if (pointerDirty) {
+        if (pointerDirty && now - lastRaycastAt >= 28) {
           pointerDirty = false;
+          lastRaycastAt = now;
           const a = State.arena;
           const nid = raycastAt(lastX, lastY);
           if (a && nid >= 0 && nid < a.nodeCount && placed[nid]) {
@@ -4059,6 +4592,7 @@
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (typeof requestDraw === 'function') requestDraw();
       }
       window.addEventListener('resize', resize);
 
@@ -4213,6 +4747,16 @@
         resize();
         fitGraph();
         renderMarkdownNote(State.selectedId, true);
+        requestDraw();
+      }
+
+      let gDirty = true, gRafPending = false;
+      function requestDraw() {
+        gDirty = true;
+        if (!gRafPending && State.view === 'graph' && !document.hidden) {
+          gRafPending = true;
+          requestAnimationFrame(drawLoop);
+        }
       }
 
       function fitGraph() {
@@ -4229,6 +4773,7 @@
         cam.zoom = Math.min(1.5, Math.max(0.05, Math.min(w / sx, h / sy) * 0.88));
         cam.panX = w * 0.5 - ((minX + maxX) * 0.5) * cam.zoom;
         cam.panY = h * 0.5 - ((minY + maxY) * 0.5) * cam.zoom;
+        requestDraw();
       }
 
       function stepRelax() {
@@ -4312,12 +4857,17 @@
         if (draggedG >= 0) {
           const w = screenToWorld(sx, sy);
           gX[draggedG] = w.x; gY[draggedG] = w.y;
+          requestDraw();
           return;
         }
-        if (isPan) { cam.panX = e.clientX - panOrigin.x; cam.panY = e.clientY - panOrigin.y; return; }
+        if (isPan) { cam.panX = e.clientX - panOrigin.x; cam.panY = e.clientY - panOrigin.y; requestDraw(); return; }
         if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
           const w = screenToWorld(sx, sy);
-          hoveredG = pickG(w.x, w.y);
+          const nextHov = pickG(w.x, w.y);
+          if (nextHov !== hoveredG) {
+            hoveredG = nextHov;
+            requestDraw();
+          }
           canvas.style.cursor = hoveredG >= 0 ? 'pointer' : 'grab';
         }
       });
@@ -4328,6 +4878,7 @@
           if (rid >= 0) selectNode(rid, true, false);
         }
         draggedG = -1; isPan = false;
+        requestDraw();
       });
 
       canvas.addEventListener('wheel', (e) => {
@@ -4337,6 +4888,7 @@
         const nextZ = Math.min(4.2, Math.max(0.04, cam.zoom * Math.exp(-e.deltaY * 0.0014)));
         const wx = (mx - cam.panX) / cam.zoom, wy = (my - cam.panY) / cam.zoom;
         cam.zoom = nextZ; cam.panX = mx - wx * cam.zoom; cam.panY = my - wy * cam.zoom;
+        requestDraw();
       }, { passive: false });
 
       function centerOnNode(nodeId) {
@@ -4348,14 +4900,20 @@
           cam.zoom = Math.max(cam.zoom, 0.78);
           cam.panX = w * 0.5 - gX[gi] * cam.zoom;
           cam.panY = h * 0.5 - gY[gi] * cam.zoom;
+          requestDraw();
         }
         renderMarkdownNote(nodeId, true);
       }
 
       function drawLoop() {
-        requestAnimationFrame(drawLoop);
-        if (State.view !== 'graph') return;
-        stepRelax();
+        gRafPending = false;
+        if (State.view !== 'graph' || document.hidden) return;
+        if (cooling >= 0.008) {
+          stepRelax();
+          gDirty = true;
+        }
+        if (!gDirty) return;
+        gDirty = false;
 
         const host = canvas.parentElement;
         if (!host) return;
@@ -4506,8 +5064,9 @@
         }
         ctx.globalAlpha = 1.0;
         ctx.restore();
+        if (cooling >= 0.008 || isPan || draggedG >= 0) requestDraw();
       }
-      requestAnimationFrame(drawLoop);
+      requestDraw();
 
       function buildMarkdownString(nodeId, limit = 80) {
         const a = State.arena;
@@ -4720,17 +5279,20 @@
         resize,
         fitGraph,
         centerOnNode,
+        requestDraw,
         renderMarkdownNote,
-        relaxHubs() { cooling = 0.85; },
+        relaxHubs() { cooling = 0.85; requestDraw(); },
         setSmartMode(flag) { smartMode = flag; rebuild(false); },
         cycleEdgeDisplay() {
           const ord = ['both', 'links', 'tree'];
           edgeDisplay = ord[(ord.indexOf(edgeDisplay) + 1) % ord.length];
+          requestDraw();
           return edgeDisplay;
         },
         cycleColorMode() {
           const ord = ['silo', 'pr', 'health', 'depth'];
           colorMode = ord[(ord.indexOf(colorMode) + 1) % ord.length];
+          requestDraw();
           return colorMode;
         },
         toggleExternal() {
@@ -4758,6 +5320,15 @@
       let links = [];       // [{ uIdx, vIdx, kind, uNode, vNode }]
       let cam = { panX: 60, panY: 0, zoom: 0.9 };
       let isPan = false, panOrigin = { x: 0, y: 0 }, downPt = { x: 0, y: 0 }, hoveredIdx = -1;
+      let mfDirty = true, mfRafPending = false;
+
+      function requestDraw() {
+        mfDirty = true;
+        if (!mfRafPending && State.view === 'flow' && !document.hidden) {
+          mfRafPending = true;
+          requestAnimationFrame(drawLoop);
+        }
+      }
 
       function resize() {
         const host = canvas.parentElement;
@@ -4767,6 +5338,7 @@
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        requestDraw();
       }
       window.addEventListener('resize', resize);
 
@@ -4979,6 +5551,7 @@
         cam.zoom = Math.min(1.25, Math.max(0.10, Math.min(w / sx, h / sy) * 0.90));
         cam.panX = w * 0.5 - ((minX + maxX) * 0.5) * cam.zoom;
         cam.panY = h * 0.5 - ((minY + maxY) * 0.5) * cam.zoom;
+        requestDraw();
       }
 
       function rebuild(reset = true) {
@@ -4986,6 +5559,7 @@
         resize();
         computeLayout();
         if (reset) fitView();
+        requestDraw();
       }
 
       function pickItem(wx, wy) {
@@ -5011,10 +5585,14 @@
         if (State.view !== 'flow') return;
         const rect = canvas.getBoundingClientRect();
         const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-        if (isPan) { cam.panX = e.clientX - panOrigin.x; cam.panY = e.clientY - panOrigin.y; return; }
+        if (isPan) { cam.panX = e.clientX - panOrigin.x; cam.panY = e.clientY - panOrigin.y; requestDraw(); return; }
         if (sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height) {
           const hit = pickItem((sx - cam.panX) / cam.zoom, (sy - cam.panY) / cam.zoom);
-          hoveredIdx = hit ? hit.idx : -1;
+          const nextHov = hit ? hit.idx : -1;
+          if (nextHov !== hoveredIdx) {
+            hoveredIdx = nextHov;
+            requestDraw();
+          }
           canvas.style.cursor = hit ? 'pointer' : 'grab';
         }
       });
@@ -5022,7 +5600,7 @@
         if (State.view !== 'flow') return;
         const moved = Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y);
         isPan = false;
-        if (moved > 6) return;
+        if (moved > 6) { requestDraw(); return; }
         const rect = canvas.getBoundingClientRect();
         const hit = pickItem((e.clientX - rect.left - cam.panX) / cam.zoom, (e.clientY - rect.top - cam.panY) / cam.zoom);
         if (!hit) return;
@@ -5030,17 +5608,20 @@
         if (it.extraDirId >= 0) {
           dirPageLimit.set(it.extraDirId, (dirPageLimit.get(it.extraDirId) || 35) + 100);
           computeLayout();
+          requestDraw();
           return;
         }
         if (it.isMoreTier) {
           depthTierLimit += 50;
           computeLayout();
+          requestDraw();
           return;
         }
         if (hit.onBadge && it.hasToggle) {
           if (expandedDirs.has(it.nodeId) && it.nodeId !== State.focusDirId) expandedDirs.delete(it.nodeId);
           else expandedDirs.add(it.nodeId);
           computeLayout();
+          requestDraw();
         } else if (it.nodeId >= 0) {
           selectNode(it.nodeId, true, false);
         }
@@ -5053,11 +5634,13 @@
         const nextZ = Math.min(3.5, Math.max(0.08, cam.zoom * Math.exp(-e.deltaY * 0.0014)));
         const wx = (mx - cam.panX) / cam.zoom, wy = (my - cam.panY) / cam.zoom;
         cam.zoom = nextZ; cam.panX = mx - wx * cam.zoom; cam.panY = my - wy * cam.zoom;
+        requestDraw();
       }, { passive: false });
 
       function drawLoop() {
-        requestAnimationFrame(drawLoop);
-        if (State.view !== 'flow') return;
+        mfRafPending = false;
+        if (State.view !== 'flow' || document.hidden || !mfDirty) return;
+        mfDirty = false;
         const host = canvas.parentElement;
         if (!host) return;
         const w = host.clientWidth, h = host.clientHeight;
@@ -5161,13 +5744,15 @@
           }
         }
         ctx.restore();
+        if (isPan) requestDraw();
       }
-      requestAnimationFrame(drawLoop);
+      requestDraw();
 
       return {
         rebuild,
         resize,
         fitView,
+        requestDraw,
         setMode(m) {
           mfMode = m;
           hintPill.textContent = m === 'depth'
@@ -5180,6 +5765,7 @@
           if (mfMode === 'depth') {
             depthTierLimit += 50;
             computeLayout();
+            requestDraw();
           } else {
             const a = State.arena;
             const add = [];
@@ -5189,6 +5775,7 @@
             }
             for (let i = 0; i < Math.min(add.length, 100); i++) expandedDirs.add(add[i]);
             computeLayout();
+            requestDraw();
           }
         },
         collapseStep() {
@@ -5207,6 +5794,7 @@
                 if (a.dirDepth[nid] === deepest) expandedDirs.delete(nid);
               });
               computeLayout();
+              requestDraw();
             }
           }
         }
@@ -5731,11 +6319,14 @@
         document.getElementById('ana-kpi-orphans').textContent = numFmt.format(a.orphanCount);
         document.getElementById('ana-kpi-deadends').textContent = `${numFmt.format(a.deadEndCount)} dead-ends`;
 
-        const healthPct = Math.max(0, Math.round(((a.realPageCount - a.issueCount) / Math.max(1, a.realPageCount)) * 100));
+        const healthPct = typeof a.archScore === 'number'
+          ? a.archScore
+          : Math.max(0, Math.round(((a.realPageCount - a.issueCount) / Math.max(1, a.realPageCount)) * 100));
+        const sccPct = Math.round((a.mainSccRatio || 1) * 100);
         const hEl = document.getElementById('ana-kpi-health');
         hEl.textContent = `${healthPct}%`;
         hEl.style.color = healthPct >= 85 ? '#10b981' : (healthPct >= 65 ? '#f59e0b' : '#ef4444');
-        document.getElementById('ana-kpi-issues').textContent = `${numFmt.format(a.issueCount)} flagged issues`;
+        document.getElementById('ana-kpi-issues').textContent = `SCC Core ${sccPct}% • ${numFmt.format(a.issueCount)} flagged`;
 
         drawHeatmap();
         drawDepthFunnel();
@@ -5932,22 +6523,76 @@
     const inspectorEl = document.getElementById('right-inspector');
     const inspTabList = document.getElementById('insp-tab-list');
 
+    function tokenizeSlugTitle(str) {
+      const tokens = new Set();
+      const parts = String(str || '').toLowerCase().split(/[^a-z0-9\u0980-\u09ff]+/);
+      for (let i = 0; i < parts.length; i++) {
+        const w = parts[i];
+        if (w.length >= 3 && w !== 'the' && w !== 'and' && w !== 'for' && w !== 'with' && w !== 'html') {
+          tokens.add(w);
+        }
+      }
+      return tokens;
+    }
+
     function computeSmartSuggestions(a, targetId) {
       if (!a || targetId <= 0 || a.nodeType[targetId] === NT_EXT) return [];
       const alreadyIn = new Set([targetId]);
-      for (let idx = a.inHead[targetId]; idx < a.inHead[targetId + 1]; idx++) alreadyIn.add(a.edgeSrc[a.inEdgeIdx[idx]]);
+      for (let idx = a.inHead[targetId]; idx < a.inHead[targetId + 1]; idx++) {
+        alreadyIn.add(a.edgeSrc[a.inEdgeIdx[idx]]);
+      }
+
+      const targetTokens = tokenizeSlugTitle(a.paths[targetId] + ' ' + a.titles[targetId]);
+      const targetOutSet = new Set();
+      const oCap = Math.min(a.outHead[targetId + 1], a.outHead[targetId] + 40);
+      for (let idx = a.outHead[targetId]; idx < oCap; idx++) {
+        targetOutSet.add(a.edgeDst[a.outEdgeIdx[idx]]);
+      }
 
       const myCid = a.clusterId[targetId];
-      const sameSilo = [], pillars = [];
+      const candidates = [];
       for (let i = 0; i < a.nodeCount; i++) {
         if (!a.isRealPage[i] || a.nodeType[i] === NT_EXT || a.nodeType[i] === NT_ORPHAN || alreadyIn.has(i)) continue;
         if (a.outInternal[i] > 95) continue;
-        if (a.clusterId[i] === myCid) sameSilo.push(i);
-        else if (a.nodeType[i] === NT_PILLAR || i === 0) pillars.push(i);
+
+        const sameSilo = a.clusterId[i] === myCid;
+        const isHub = a.nodeType[i] === NT_PILLAR || i === 0;
+        if (!sameSilo && !isHub) continue;
+
+        const effYield = a.pageRank[i] / (1 + 0.12 * a.outInternal[i]);
+        let jacc = 0;
+        if (targetTokens.size > 0) {
+          const candTokens = tokenizeSlugTitle(a.paths[i] + ' ' + a.titles[i]);
+          let overlap = 0;
+          candTokens.forEach(t => { if (targetTokens.has(t)) overlap++; });
+          if (overlap > 0) jacc = overlap / (targetTokens.size + candTokens.size - overlap);
+        }
+
+        let coCite = false;
+        if (targetOutSet.size > 0) {
+          const cCap = Math.min(a.outHead[i + 1], a.outHead[i] + 24);
+          for (let idx = a.outHead[i]; idx < cCap; idx++) {
+            if (targetOutSet.has(a.edgeDst[a.outEdgeIdx[idx]])) { coCite = true; break; }
+          }
+        }
+
+        const siloMul = sameSilo ? 1.55 : 1.0;
+        const depthVal = a.clickDepth[i] >= 999 ? 4 : a.clickDepth[i];
+        const depthMul = 1.0 + 0.9 / (1 + depthVal);
+        const topicMul = 1.0 + 2.4 * jacc + (coCite ? 0.35 : 0);
+        const score = effYield * siloMul * depthMul * topicMul;
+
+        const reasons = [];
+        if (sameSilo) reasons.push('Same Silo');
+        else reasons.push('Authority Hub');
+        if (jacc > 0.12) reasons.push('Topic Match');
+        if (coCite) reasons.push('Co-Cited');
+        if (depthVal <= 1) reasons.push('Shallow Rescue');
+
+        candidates.push({ id: i, score, reason: reasons.slice(0, 2).join(' · ') });
       }
-      sameSilo.sort((u, v) => a.pageRank[v] - a.pageRank[u]);
-      pillars.sort((u, v) => a.pageRank[v] - a.pageRank[u]);
-      return sameSilo.slice(0, 6).concat(pillars.slice(0, 3)).slice(0, 8);
+      candidates.sort((u, v) => v.score - u.score);
+      return candidates.slice(0, 8);
     }
 
     function renderInspector(nid) {
@@ -6073,16 +6718,16 @@
           return;
         }
         inspTabList.innerHTML = `
-          <div class="text-[11px] opacity-75 pb-1">IR-Efficiency Recommendations (add contextual body links from these hubs):</div>
-          ${recs.map(hid => `
+          <div class="text-[11px] opacity-75 pb-1">Marginal-Equity + Topic-Affinity Suggestions (link from these hubs):</div>
+          ${recs.map(rec => `
             <div class="rounded-xl p-2.5 space-y-1" style="background:var(--surface-muted)">
               <div class="flex items-center justify-between gap-2">
-                <button data-ihop="${hid}" class="font-semibold text-[11px] text-left hover:underline truncate">${esc(a.titles[hid])}</button>
-                <span class="font-mono-code text-[10px] font-bold text-[#f97316] shrink-0">PR ${fmtPr(a.pageRank[hid])}</span>
+                <button data-ihop="${rec.id}" class="font-semibold text-[11px] text-left hover:underline truncate">${esc(a.titles[rec.id])}</button>
+                <span class="font-mono-code text-[10px] font-bold text-[#f97316] shrink-0">PR ${fmtPr(a.pageRank[rec.id])} · ${rec.reason}</span>
               </div>
               <div class="flex items-center justify-between gap-2">
-                <span class="font-mono-code text-[10px] opacity-60 truncate">${esc(a.paths[hid])}</span>
-                <button data-cp-a="${hid}" class="spring-btn rounded-lg px-2 py-0.5 font-mono-code text-[10px] font-semibold text-[#2563eb]">Copy &lt;a&gt;</button>
+                <span class="font-mono-code text-[10px] opacity-60 truncate">${esc(a.paths[rec.id])}</span>
+                <button data-cp-a="${rec.id}" class="spring-btn rounded-lg px-2 py-0.5 font-mono-code text-[10px] font-semibold text-[#2563eb]">Copy &lt;a&gt;</button>
               </div>
             </div>`).join('')}`;
       }
@@ -6126,6 +6771,8 @@
       Engine3D.syncSelectionBeams(nid);
       if (fly3D && State.view === 'world') Engine3D.flyToNode(nid);
       EngineGraph.renderMarkdownNote(nid, true);
+      EngineGraph.requestDraw();
+      EngineMindFlow.requestDraw();
       EngineExplorer.onSelect(nid);
     }
 
@@ -6169,7 +6816,8 @@
       State.focusClusterId = -1;
       State.focusEgoId = -1;
 
-      document.getElementById('seed-url-input').value = arena.domain;
+      const seedEl = document.getElementById('seed-url-input');
+      if (seedEl && document.activeElement !== seedEl) seedEl.value = arena.domain;
       document.getElementById('focus-banner').classList.add('hidden');
       document.getElementById('focus-banner').classList.remove('flex');
 
@@ -6428,11 +7076,18 @@
       document.getElementById('stage-analytics').classList.toggle('active', next === 'analytics');
 
       if (next === 'world') Engine3D.resize();
-      if (next === 'graph') { EngineGraph.resize(); EngineGraph.fitGraph(); }
-      if (next === 'flow') { EngineMindFlow.resize(); EngineMindFlow.fitView(); }
+      if (next === 'graph') { EngineGraph.resize(); EngineGraph.fitGraph(); EngineGraph.requestDraw(); }
+      if (next === 'flow') { EngineMindFlow.resize(); EngineMindFlow.fitView(); EngineMindFlow.requestDraw(); }
       if (next === 'explorer') EngineExplorer.refresh();
       if (next === 'analytics') EngineAnalytics.render();
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        if (State.view === 'graph') EngineGraph.requestDraw();
+        else if (State.view === 'flow') EngineMindFlow.requestDraw();
+      }
+    });
 
     document.querySelectorAll('.mode-tab-btn').forEach(btn => btn.addEventListener('click', () => switchView(btn.dataset.view)));
 
@@ -6487,6 +7142,7 @@
 
     document.getElementById('sel-max-pages').addEventListener('change', (e) => { State.maxPages = Number(e.target.value); });
     document.getElementById('rng-workers').addEventListener('input', (e) => {
+      State.userSetConcurrency = true;
       State.concurrency = Number(e.target.value);
       document.getElementById('lbl-workers').textContent = String(State.concurrency);
     });
@@ -6528,6 +7184,8 @@
       document.getElementById('ico-theme-sun').classList.toggle('hidden', !isDark);
       document.getElementById('ico-theme-moon').classList.toggle('hidden', isDark);
       Engine3D.applyTheme(isDark);
+      EngineGraph.requestDraw();
+      EngineMindFlow.requestDraw();
       if (State.view === 'analytics') EngineAnalytics.render();
     });
 
@@ -6635,6 +7293,9 @@
         selectedId: State.selectedId,
         focusDirId: State.focusDirId,
         hasLocalRelay: State.hasLocalRelay,
+        relayEndpoint: State.relayEndpoint,
+        concurrency: State.concurrency,
+        workerPoolSize: WORKER_POOL_SIZE,
         drawCalls: Engine3D.getDrawCalls(),
         arenaSummary: State.arena ? {
           domain: State.arena.domain,
@@ -6643,15 +7304,19 @@
           folderCount: State.arena.folderCount,
           edgeCount: State.arena.edgeCount,
           orphanCount: State.arena.orphanCount,
-          externalDomainCount: State.arena.externalDomainCount
+          externalDomainCount: State.arena.externalDomainCount,
+          archScore: State.arena.archScore,
+          sccCount: State.arena.sccCount,
+          mainSccRatio: State.arena.mainSccRatio
         } : null
       })
     };
 
     // Boot Immediately (<120ms) into Unified 3,200-Page / 24,000-Link Showcase
     (async function bootAtlasNexus() {
-      detectLocalServerRelay();
-      setStatus('Initializing unified architecture + link network…', 'busy', 45);
+      syncWorkerConcurrencyUi(State.concurrency);
+      relayDetectPromise = detectLocalServerRelay();
+      setStatus(`Initializing unified architecture + link network (${WORKER_POOL_SIZE} CPU cores)…`, 'busy', 45);
       const { arena } = await askWorker({ type: 'GEN_BENCHMARK', preset: 'editorial' });
       commitArena(arena, false);
     })();
