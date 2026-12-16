@@ -1,10 +1,11 @@
 /**
- * AtlasNexus — Cloudflare Worker with Static Assets + Streaming Edge Crawl Relay
- * Serves the static spatial workspace via env.ASSETS and exposes /api/health & /api/fetch
- * for CORS-free parallel HTML/sitemap crawling at the Cloudflare edge.
+ * AtlasNexus — Cloudflare Edge Worker (Static Assets / Cached Origin + Streaming Crawl Relay)
+ * Serves index.html via env.ASSETS (when deployed via Wrangler) or cached GitHub Pages origin,
+ * and exposes /api/health & /api/fetch for CORS-free parallel HTML/sitemap crawling at the edge.
  */
 
 const BLOCKED_HOST_RE = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|::1|\[::1\]|169\.254\.169\.254|metadata\.google\.internal|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/i;
+const FALLBACK_ORIGIN_URL = 'https://iliassami.github.io/atlas-nexus/index.html';
 
 function jsonResponse(payload, status = 200) {
   return new Response(JSON.stringify(payload), {
@@ -100,6 +101,24 @@ export default {
       }
     }
 
-    return env.ASSETS.fetch(request);
+    if (env?.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    if (reqUrl.pathname === '/' || reqUrl.pathname === '/index.html') {
+      const originRes = await fetch(FALLBACK_ORIGIN_URL, {
+        cf: { cacheEverything: true, cacheTtl: 300 }
+      });
+      return new Response(originRes.body, {
+        status: originRes.ok ? 200 : 502,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+          'X-Content-Type-Options': 'nosniff'
+        }
+      });
+    }
+
+    return new Response('Not found', { status: 404 });
   }
 };
